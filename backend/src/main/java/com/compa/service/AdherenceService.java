@@ -58,26 +58,59 @@ public class AdherenceService {
         return snapshotRepository.save(snapshot);
     }
 
+    // Cumplimiento = tareas cumplidas / tareas programadas en el plan para esa ventana.
+    // Antes se dividía por las tareas reportadas, por eso salía 100% con pocos check-ins.
     private double calculateCompliance(Long estudianteId, LocalDate from, LocalDate to) {
+        long scheduled = countScheduledTasks(estudianteId, from, to);
+        if (scheduled == 0) return 0.0;
+
         List<DailyCheckIn> checkIns = checkInRepository
                 .findByEstudianteIdAndCheckInDateBetween(estudianteId, from, to);
 
-        if (checkIns.isEmpty()) return 0.0;
-
-        long totalTasks = 0;
         long completedTasks = 0;
-
         for (DailyCheckIn checkIn : checkIns) {
-            List<TaskCheckIn> taskCheckIns = taskCheckInRepository
-                    .findByCheckInId(checkIn.getId());
-            totalTasks += taskCheckIns.size();
-            completedTasks += taskCheckIns.stream()
+            completedTasks += taskCheckInRepository.findByCheckInId(checkIn.getId())
+                    .stream()
                     .filter(TaskCheckIn::isCompleted)
                     .count();
         }
 
-        if (totalTasks == 0) return 0.0;
-        return Math.round((completedTasks * 100.0 / totalTasks) * 10.0) / 10.0;
+        // Tope de 100% por si hay más check-ins que tareas programadas
+        double pct = Math.min(100.0, completedTasks * 100.0 / scheduled);
+        return Math.round(pct * 10.0) / 10.0;
+    }
+
+    // Cuenta cuántas tareas le tocaban al estudiante entre dos fechas, según sus planes
+    private long countScheduledTasks(Long estudianteId, LocalDate from, LocalDate to) {
+        long total = 0;
+
+        for (HabitPlan plan : habitPlanRepository.findByEstudianteId(estudianteId)) {
+            // Solo cuenta los días en que el plan estuvo vigente
+            LocalDate start = from.isAfter(plan.getStartDate()) ? from : plan.getStartDate();
+            LocalDate finish = (plan.getEndDate() != null && plan.getEndDate().isBefore(to))
+                    ? plan.getEndDate() : to;
+            if (start.isAfter(finish)) continue;
+
+            long days = java.time.temporal.ChronoUnit.DAYS.between(start, finish) + 1;
+
+            for (HabitTask task : plan.getTasks()) {
+                List<String> specific = task.getSpecificDays();
+
+                if (specific != null && !specific.isEmpty()) {
+                    // Tarea con días fijos: cuenta cada día de la ventana que coincida
+                    for (LocalDate d = start; !d.isAfter(finish); d = d.plusDays(1)) {
+                        String raw = d.getDayOfWeek()
+                                .getDisplayName(java.time.format.TextStyle.FULL, new Locale("es", "CO"));
+                        String dayName = raw.substring(0, 1).toUpperCase() + raw.substring(1);
+                        if (specific.contains(dayName)) total++;
+                    }
+                } else if (task.getWeeklyGoal() != null) {
+                    // Tarea con meta semanal: se reparte según los días de la ventana
+                    total += Math.round(task.getWeeklyGoal() * days / 7.0);
+                }
+            }
+        }
+        return total;
     }
 
     private int calculateStreak(Long estudianteId) {
@@ -111,36 +144,48 @@ public class AdherenceService {
         return streak;
     }
 
+    // Consistencia = de los días con tareas programadas, en cuántos hizo check-in (últimos 14 días).
     private double calculateConsistency(Long estudianteId, LocalDate from, LocalDate to) {
-        List<DailyCheckIn> checkIns = checkInRepository
-                .findByEstudianteIdAndCheckInDateBetween(estudianteId, from, to);
+        Set<LocalDate> scheduledDays = getScheduledDays(estudianteId, from, to);
+        if (scheduledDays.isEmpty()) return 0.0;
 
-        if (checkIns.size() < 2) return 0.0;
+        long reported = checkInRepository
+                .findByEstudianteIdAndCheckInDateBetween(estudianteId, from, to)
+                .stream()
+                .map(DailyCheckIn::getCheckInDate)
+                .filter(scheduledDays::contains)
+                .distinct()
+                .count();
 
-        List<Double> dailyRates = new ArrayList<>();
+        double pct = Math.min(100.0, reported * 100.0 / scheduledDays.size());
+        return Math.round(pct * 10.0) / 10.0;
+    }
 
-        for (DailyCheckIn checkIn : checkIns) {
-            List<TaskCheckIn> taskCheckIns = taskCheckInRepository
-                    .findByCheckInId(checkIn.getId());
-            if (!taskCheckIns.isEmpty()) {
-                long completed = taskCheckIns.stream()
-                        .filter(TaskCheckIn::isCompleted).count();
-                dailyRates.add(completed * 100.0 / taskCheckIns.size());
+    // Días de la ventana en los que el estudiante tenía al menos una tarea programada
+    private Set<LocalDate> getScheduledDays(Long estudianteId, LocalDate from, LocalDate to) {
+        Set<LocalDate> days = new HashSet<>();
+
+        for (HabitPlan plan : habitPlanRepository.findByEstudianteId(estudianteId)) {
+            LocalDate start = from.isAfter(plan.getStartDate()) ? from : plan.getStartDate();
+            LocalDate finish = (plan.getEndDate() != null && plan.getEndDate().isBefore(to))
+                    ? plan.getEndDate() : to;
+
+            for (LocalDate d = start; !d.isAfter(finish); d = d.plusDays(1)) {
+                String raw = d.getDayOfWeek()
+                        .getDisplayName(java.time.format.TextStyle.FULL, new Locale("es", "CO"));
+                String dayName = raw.substring(0, 1).toUpperCase() + raw.substring(1);
+
+                for (HabitTask task : plan.getTasks()) {
+                    List<String> specific = task.getSpecificDays();
+                    // Si la tarea no tiene días fijos (solo meta semanal), cualquier día cuenta
+                    if (specific == null || specific.isEmpty() || specific.contains(dayName)) {
+                        days.add(d);
+                        break;
+                    }
+                }
             }
         }
-
-        if (dailyRates.isEmpty()) return 0.0;
-
-        double mean = dailyRates.stream()
-                .mapToDouble(Double::doubleValue).average().orElse(0.0);
-
-        double variance = dailyRates.stream()
-                .mapToDouble(r -> Math.pow(r - mean, 2))
-                .average().orElse(0.0);
-
-        double stdDev = Math.sqrt(variance);
-
-        return Math.max(0.0, Math.round((100.0 - stdDev) * 10.0) / 10.0);
+        return days;
     }
 
     public AdherenceSnapshot getLatestSnapshot(Long estudianteId) {
